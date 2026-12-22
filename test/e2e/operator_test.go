@@ -114,7 +114,7 @@ func TestResourceOverrideExemptNamespace(t *testing.T) {
 		},
 	}
 	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
+	defer helper.RemoveAdmissionWebhook(t.Context(), t, client.Operator, current.GetName())
 	helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
 
 	f := &helper.PreCondition{Client: client.Kubernetes}

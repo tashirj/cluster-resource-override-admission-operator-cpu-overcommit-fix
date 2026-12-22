@@ -82,7 +82,7 @@ func TestUpgradePost(t *testing.T) {
 
 	t.Log("verifying CR still exists after upgrade")
 	helper.GetClusterResourceOverride(t, client.Operator, "cluster")
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, "cluster")
+	defer helper.RemoveAdmissionWebhook(t.Context(), t, client.Operator, "cluster")
 
 	t.Log("waiting for CR to become Available after upgrade")
 	helper.Wait(t, client.Operator, "cluster", helper.IsAvailable)

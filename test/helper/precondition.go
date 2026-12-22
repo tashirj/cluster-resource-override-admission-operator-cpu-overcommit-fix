@@ -1,7 +1,6 @@
 package helper
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -22,7 +21,7 @@ type PreCondition struct {
 
 func (f *PreCondition) MustHaveAdmissionRegistrationV1(t *testing.T) {
 	apiGroupList := &metav1.APIGroupList{}
-	err := f.Client.Discovery().RESTClient().Get().AbsPath("/apis").Do(context.TODO()).Into(apiGroupList)
+	err := f.Client.Discovery().RESTClient().Get().AbsPath("/apis").Do(t.Context()).Into(apiGroupList)
 	require.NoError(t, err, "fetching /apis")
 
 	t.Log("finding the admissionregistration.k8s.io API group in the /apis discovery document")
@@ -55,7 +54,7 @@ func (f *PreCondition) MustHaveClusterResourceOverrideAdmissionConfiguration(t *
 	var configuration *admissionregistrationv1.MutatingWebhookConfiguration
 	var err error
 	pollErr := wait.Poll(WaitInterval, WaitTimeout, func() (bool, error) {
-		configuration, err = f.Client.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(context.TODO(), webhookName, metav1.GetOptions{})
+		configuration, err = f.Client.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(t.Context(), webhookName, metav1.GetOptions{})
 		return (err == nil && configuration != nil), nil
 	})
 
@@ -70,7 +69,7 @@ func (f *PreCondition) MustHaveValidatingAdmissionPolicy(t *testing.T) {
 	var configuration *admissionregistrationv1.ValidatingAdmissionPolicy
 	var err error
 	pollErr := wait.Poll(WaitInterval, WaitTimeout, func() (bool, error) {
-		configuration, err = f.Client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(context.TODO(), validatingAdmissionPolicyName, metav1.GetOptions{})
+		configuration, err = f.Client.AdmissionregistrationV1().ValidatingAdmissionPolicies().Get(t.Context(), validatingAdmissionPolicyName, metav1.GetOptions{})
 		return (err == nil && configuration != nil), nil
 	})
 

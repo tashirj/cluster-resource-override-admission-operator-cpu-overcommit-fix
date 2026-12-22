@@ -36,6 +36,10 @@ var (
 	WaitTimeout  time.Duration = 5 * time.Minute
 )
 
+// Disposer is a cleanup function for a test resource. It may be invoked from a
+// defer or from t.Cleanup. t.Cleanup runs after t.Context() is canceled, so
+// disposers must not use the test context for API calls; they use a detached
+// context instead.
 type Disposer func()
 
 func (d Disposer) Dispose() {
@@ -79,7 +83,7 @@ func EnsureAdmissionWebhook(t *testing.T, client versioned.Interface, name strin
 	}
 
 	var err error
-	current, err = client.OperatorV1().ClusterResourceOverrides().Create(context.TODO(), &cluster, metav1.CreateOptions{})
+	current, err = client.OperatorV1().ClusterResourceOverrides().Create(t.Context(), &cluster, metav1.CreateOptions{})
 	if err == nil {
 		return
 	}
@@ -88,7 +92,7 @@ func EnsureAdmissionWebhook(t *testing.T, client versioned.Interface, name strin
 		require.FailNowf(t, "unexpected error - %s", err.Error())
 	}
 
-	current, err = client.OperatorV1().ClusterResourceOverrides().Get(context.TODO(), "cluster", metav1.GetOptions{})
+	current, err = client.OperatorV1().ClusterResourceOverrides().Get(t.Context(), "cluster", metav1.GetOptions{})
 	require.NoErrorf(t, err, "failed to get - %v", err)
 	require.NotNil(t, current)
 
@@ -99,7 +103,7 @@ func EnsureAdmissionWebhook(t *testing.T, client versioned.Interface, name strin
 	}
 
 	current.Spec.PodResourceOverride = *override.DeepCopy()
-	current, err = client.OperatorV1().ClusterResourceOverrides().Update(context.TODO(), current, metav1.UpdateOptions{})
+	current, err = client.OperatorV1().ClusterResourceOverrides().Update(t.Context(), current, metav1.UpdateOptions{})
 	require.NoErrorf(t, err, "failed to update - %v", err)
 	require.NotNil(t, current)
 	return
@@ -107,13 +111,13 @@ func EnsureAdmissionWebhook(t *testing.T, client versioned.Interface, name strin
 
 // RemoveAdmissionWebhook deletes the named ClusterResourceOverride.
 //
-// Its API calls must keep using a detached context. Callers that invoke it from
-// defer are unaffected either way, but setupCRO (test/e2e/e2e_test.go) and
-// tls_profile_test.go register it with t.Cleanup, which runs after t.Context()
-// is canceled. Moving these calls to t.Context() would make those two cleanups
-// fail with "context canceled" and leave the CR behind.
-func RemoveAdmissionWebhook(t *testing.T, client versioned.Interface, name string) {
-	_, err := client.OperatorV1().ClusterResourceOverrides().Get(context.TODO(), name, metav1.GetOptions{})
+// The caller supplies ctx so cleanup paths can choose a context that outlives
+// the test. t.Context() is canceled just before t.Cleanup functions run, so
+// callers that register this via t.Cleanup (setupCRO in test/e2e/e2e_test.go
+// and tls_profile_test.go) must pass a detached context; otherwise the
+// Get/Delete fail with "context canceled" and the CR is left behind.
+func RemoveAdmissionWebhook(ctx context.Context, t *testing.T, client versioned.Interface, name string) {
+	_, err := client.OperatorV1().ClusterResourceOverrides().Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		if !k8serrors.IsAlreadyExists(err) {
 			require.FailNowf(t, "unexpected error - %s", err.Error())
@@ -122,7 +126,7 @@ func RemoveAdmissionWebhook(t *testing.T, client versioned.Interface, name strin
 		return
 	}
 
-	err = client.OperatorV1().ClusterResourceOverrides().Delete(context.TODO(), name, metav1.DeleteOptions{})
+	err = client.OperatorV1().ClusterResourceOverrides().Delete(ctx, name, metav1.DeleteOptions{})
 	require.NoError(t, err)
 }
 
@@ -139,13 +143,13 @@ func NewNamespace(t *testing.T, client kubernetes.Interface, name string, optIn 
 		}
 	}
 
-	object, err := client.CoreV1().Namespaces().Create(context.TODO(), request, metav1.CreateOptions{})
+	object, err := client.CoreV1().Namespaces().Create(t.Context(), request, metav1.CreateOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, object)
 
 	ns = object
 	disposer = func() {
-		err := client.CoreV1().Namespaces().Delete(context.TODO(), object.Name, metav1.DeleteOptions{})
+		err := client.CoreV1().Namespaces().Delete(context.Background(), object.Name, metav1.DeleteOptions{})
 		require.NoError(t, err)
 	}
 	return
@@ -154,14 +158,14 @@ func NewNamespace(t *testing.T, client kubernetes.Interface, name string, optIn 
 // NewExactNamespace gets or creates a namespace with the given name. Only use when the exact name matters (e.g. testing system namespace policies). Prefer NewNamespace for all other tests.
 func NewExactNamespace(t *testing.T, client kubernetes.Interface, name string) (ns *corev1.Namespace, disposer Disposer) {
 	created := false
-	object, err := client.CoreV1().Namespaces().Get(context.TODO(), name, metav1.GetOptions{})
+	object, err := client.CoreV1().Namespaces().Get(t.Context(), name, metav1.GetOptions{})
 	if k8serrors.IsNotFound(err) {
 		request := &corev1.Namespace{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: name,
 			},
 		}
-		object, err = client.CoreV1().Namespaces().Create(context.TODO(), request, metav1.CreateOptions{})
+		object, err = client.CoreV1().Namespaces().Create(t.Context(), request, metav1.CreateOptions{})
 		created = true
 	}
 	require.NoError(t, err)
@@ -170,7 +174,7 @@ func NewExactNamespace(t *testing.T, client kubernetes.Interface, name string) (
 	ns = object
 	disposer = func() {
 		if created {
-			err := client.CoreV1().Namespaces().Delete(context.TODO(), object.Name, metav1.DeleteOptions{})
+			err := client.CoreV1().Namespaces().Delete(context.Background(), object.Name, metav1.DeleteOptions{})
 			require.NoError(t, err)
 		}
 	}
@@ -185,13 +189,13 @@ func NewPod(t *testing.T, client kubernetes.Interface, namespace string, spec co
 		Spec: spec,
 	}
 
-	object, err := client.CoreV1().Pods(namespace).Create(context.TODO(), request, metav1.CreateOptions{})
+	object, err := client.CoreV1().Pods(namespace).Create(t.Context(), request, metav1.CreateOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, object)
 
 	pod = object
 	disposer = func() {
-		err := client.CoreV1().Pods(object.Namespace).Delete(context.TODO(), object.Name, metav1.DeleteOptions{})
+		err := client.CoreV1().Pods(object.Namespace).Delete(context.Background(), object.Name, metav1.DeleteOptions{})
 		require.NoError(t, err)
 	}
 	return
@@ -229,13 +233,13 @@ func NewPodWithResourceRequirement(t *testing.T, client kubernetes.Interface, na
 		},
 	}
 
-	object, err := client.CoreV1().Pods(namespace).Create(context.TODO(), request, metav1.CreateOptions{})
+	object, err := client.CoreV1().Pods(namespace).Create(t.Context(), request, metav1.CreateOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, object)
 
 	pod = object
 	disposer = func() {
-		err := client.CoreV1().Pods(object.Namespace).Delete(context.TODO(), object.Name, metav1.DeleteOptions{})
+		err := client.CoreV1().Pods(object.Namespace).Delete(context.Background(), object.Name, metav1.DeleteOptions{})
 		require.NoError(t, err)
 	}
 	return
@@ -274,20 +278,20 @@ func NewPodWithLabels(t *testing.T, client kubernetes.Interface, namespace strin
 		},
 	}
 
-	object, err := client.CoreV1().Pods(namespace).Create(context.TODO(), request, metav1.CreateOptions{})
+	object, err := client.CoreV1().Pods(namespace).Create(t.Context(), request, metav1.CreateOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, object)
 
 	pod = object
 	disposer = func() {
-		err := client.CoreV1().Pods(object.Namespace).Delete(context.TODO(), object.Name, metav1.DeleteOptions{})
+		err := client.CoreV1().Pods(object.Namespace).Delete(context.Background(), object.Name, metav1.DeleteOptions{})
 		require.NoError(t, err)
 	}
 	return
 }
 
 func GetClusterResourceOverride(t *testing.T, client versioned.Interface, name string) *operatorv1.ClusterResourceOverride {
-	current, err := client.OperatorV1().ClusterResourceOverrides().Get(context.TODO(), name, metav1.GetOptions{})
+	current, err := client.OperatorV1().ClusterResourceOverrides().Get(t.Context(), name, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, current)
 
@@ -295,8 +299,8 @@ func GetClusterResourceOverride(t *testing.T, client versioned.Interface, name s
 }
 
 func Wait(t *testing.T, client versioned.Interface, name string, f ConditionFunc) (override *operatorv1.ClusterResourceOverride) {
-	err := wait.PollUntilContextTimeout(context.TODO(), WaitInterval, WaitTimeout, true, func(ctx context.Context) (done bool, err error) {
-		override, err = client.OperatorV1().ClusterResourceOverrides().Get(context.TODO(), name, metav1.GetOptions{})
+	err := wait.PollUntilContextTimeout(t.Context(), WaitInterval, WaitTimeout, true, func(ctx context.Context) (done bool, err error) {
+		override, err = client.OperatorV1().ClusterResourceOverrides().Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			return
 		}
@@ -315,14 +319,14 @@ func Wait(t *testing.T, client versioned.Interface, name string, f ConditionFunc
 }
 
 func GetConfigMap(t *testing.T, client kubernetes.Interface, namespace, name string) (cm *corev1.ConfigMap) {
-	cm, err := client.CoreV1().ConfigMaps(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+	cm, err := client.CoreV1().ConfigMaps(namespace).Get(t.Context(), name, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, cm)
 	return
 }
 
 func WaitForConfigMap(t *testing.T, client kubernetes.Interface, namespace, name string, original *corev1.ConfigMap) (cm *corev1.ConfigMap) {
-	err := wait.PollUntilContextTimeout(context.TODO(), WaitInterval, WaitTimeout, true, func(ctx context.Context) (done bool, err error) {
+	err := wait.PollUntilContextTimeout(t.Context(), WaitInterval, WaitTimeout, true, func(ctx context.Context) (done bool, err error) {
 		cm, err = client.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			if k8serrors.IsNotFound(err) {
@@ -653,19 +657,19 @@ func NewLimitRanges(t *testing.T, client kubernetes.Interface, namespace string,
 		Spec: spec,
 	}
 
-	object, err := client.CoreV1().LimitRanges(namespace).Create(context.TODO(), &request, metav1.CreateOptions{})
+	object, err := client.CoreV1().LimitRanges(namespace).Create(t.Context(), &request, metav1.CreateOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, object)
 
 	disposer = func() {
-		err := client.CoreV1().LimitRanges(object.Namespace).Delete(context.TODO(), object.Name, metav1.DeleteOptions{})
+		err := client.CoreV1().LimitRanges(object.Namespace).Delete(context.Background(), object.Name, metav1.DeleteOptions{})
 		require.NoError(t, err)
 	}
 	return
 }
 
 func GetDeployment(t *testing.T, client kubernetes.Interface, namespace, name string) *appsv1.Deployment {
-	deployment, err := client.AppsV1().Deployments(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+	deployment, err := client.AppsV1().Deployments(namespace).Get(t.Context(), name, metav1.GetOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, deployment)
 	return deployment
@@ -673,7 +677,7 @@ func GetDeployment(t *testing.T, client kubernetes.Interface, namespace, name st
 
 func WaitForDeploymentRollout(t *testing.T, client kubernetes.Interface, namespace, name string) {
 	t.Helper()
-	err := wait.PollUntilContextTimeout(context.TODO(), 2*time.Second, 3*time.Minute, true, func(ctx context.Context) (bool, error) {
+	err := wait.PollUntilContextTimeout(t.Context(), 2*time.Second, 3*time.Minute, true, func(ctx context.Context) (bool, error) {
 		d, err := client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			if k8serrors.IsNotFound(err) {
@@ -705,13 +709,13 @@ var clusterOperatorGVR = schema.GroupVersionResource{
 // GetAPIServerTLSProfile returns the raw JSON bytes of the current
 // spec.tlsSecurityProfile field of the cluster APIServer object, or nil if
 // the field is not set.
-func GetAPIServerTLSProfile(t *testing.T, config *rest.Config) []byte {
+func GetAPIServerTLSProfile(ctx context.Context, t *testing.T, config *rest.Config) []byte {
 	t.Helper()
 
 	dynClient, err := dynamic.NewForConfig(config)
 	require.NoError(t, err)
 
-	apiServer, err := dynClient.Resource(apiServerGVR).Get(context.TODO(), "cluster", metav1.GetOptions{})
+	apiServer, err := dynClient.Resource(apiServerGVR).Get(ctx, "cluster", metav1.GetOptions{})
 	require.NoError(t, err)
 
 	profile, found, err := unstructured.NestedFieldNoCopy(apiServer.Object, "spec", "tlsSecurityProfile")
@@ -728,7 +732,7 @@ func GetAPIServerTLSProfile(t *testing.T, config *rest.Config) []byte {
 // SetAPIServerTLSProfile patches spec.tlsSecurityProfile on the cluster
 // APIServer object to the value encoded in profileJSON. Pass nil to clear the
 // field (restoring the cluster default).
-func SetAPIServerTLSProfile(t *testing.T, config *rest.Config, profileJSON []byte) {
+func SetAPIServerTLSProfile(ctx context.Context, t *testing.T, config *rest.Config, profileJSON []byte) {
 	t.Helper()
 
 	dynClient, err := dynamic.NewForConfig(config)
@@ -748,7 +752,7 @@ func SetAPIServerTLSProfile(t *testing.T, config *rest.Config, profileJSON []byt
 	require.NoError(t, err)
 
 	_, err = dynClient.Resource(apiServerGVR).Patch(
-		context.TODO(), "cluster",
+		ctx, "cluster",
 		types.MergePatchType,
 		patchBytes,
 		metav1.PatchOptions{},
@@ -758,13 +762,13 @@ func SetAPIServerTLSProfile(t *testing.T, config *rest.Config, profileJSON []byt
 
 // GetAPIServerTLSAdherencePolicy returns the current spec.tlsAdherence value
 // of the cluster APIServer object, or "" if unset.
-func GetAPIServerTLSAdherencePolicy(t *testing.T, config *rest.Config) string {
+func GetAPIServerTLSAdherencePolicy(ctx context.Context, t *testing.T, config *rest.Config) string {
 	t.Helper()
 
 	dynClient, err := dynamic.NewForConfig(config)
 	require.NoError(t, err)
 
-	apiServer, err := dynClient.Resource(apiServerGVR).Get(context.TODO(), "cluster", metav1.GetOptions{})
+	apiServer, err := dynClient.Resource(apiServerGVR).Get(ctx, "cluster", metav1.GetOptions{})
 	require.NoError(t, err)
 
 	policy, _, _ := unstructured.NestedString(apiServer.Object, "spec", "tlsAdherence")
@@ -773,16 +777,16 @@ func GetAPIServerTLSAdherencePolicy(t *testing.T, config *rest.Config) string {
 
 // SetAPIServerTLSAdherencePolicy patches spec.tlsAdherence on the cluster
 // APIServer object. Pass "" to clear the field (restoring the cluster default).
-func SetAPIServerTLSAdherencePolicy(t *testing.T, config *rest.Config, policy string) {
+func SetAPIServerTLSAdherencePolicy(ctx context.Context, t *testing.T, config *rest.Config, policy string) {
 	t.Helper()
-	require.NoError(t, TrySetAPIServerTLSAdherencePolicy(t, config, policy))
+	require.NoError(t, TrySetAPIServerTLSAdherencePolicy(ctx, t, config, policy))
 }
 
 // TrySetAPIServerTLSAdherencePolicy patches spec.tlsAdherence on the cluster
 // APIServer object and returns any error, allowing callers to decide whether to
 // skip when the TLSAdherence feature gate is not available. Pass "" to clear the
 // field (restoring the cluster default).
-func TrySetAPIServerTLSAdherencePolicy(t *testing.T, config *rest.Config, policy string) error {
+func TrySetAPIServerTLSAdherencePolicy(ctx context.Context, t *testing.T, config *rest.Config, policy string) error {
 	t.Helper()
 
 	dynClient, err := dynamic.NewForConfig(config)
@@ -806,7 +810,7 @@ func TrySetAPIServerTLSAdherencePolicy(t *testing.T, config *rest.Config, policy
 	}
 
 	_, err = dynClient.Resource(apiServerGVR).Patch(
-		context.TODO(), "cluster",
+		ctx, "cluster",
 		types.MergePatchType,
 		patchBytes,
 		metav1.PatchOptions{},
@@ -829,7 +833,7 @@ func IsFeatureGateEnabled(t *testing.T, config *rest.Config, name string) bool {
 	dynClient, err := dynamic.NewForConfig(config)
 	require.NoError(t, err)
 
-	fg, err := dynClient.Resource(featureGateGVR).Get(context.TODO(), "cluster", metav1.GetOptions{})
+	fg, err := dynClient.Resource(featureGateGVR).Get(t.Context(), "cluster", metav1.GetOptions{})
 	require.NoError(t, err)
 
 	featureGates, found, err := unstructured.NestedSlice(fg.Object, "status", "featureGates")
@@ -866,7 +870,7 @@ func IsFeatureGateEnabled(t *testing.T, config *rest.Config, name string) bool {
 func WaitForOperandTLSArgs(t *testing.T, client kubernetes.Interface, namespace, deploymentName, containerName string, want tlsprofile.Args) {
 	t.Helper()
 
-	err := wait.PollUntilContextTimeout(context.TODO(), WaitInterval, WaitTimeout, true, func(ctx context.Context) (bool, error) {
+	err := wait.PollUntilContextTimeout(t.Context(), WaitInterval, WaitTimeout, true, func(ctx context.Context) (bool, error) {
 		deployment, err := client.AppsV1().Deployments(namespace).Get(ctx, deploymentName, metav1.GetOptions{})
 		if err != nil {
 			if k8serrors.IsNotFound(err) {
@@ -911,7 +915,7 @@ func operandTLSArgsMatch(args []string, want tlsprofile.Args) bool {
 // Available=True, Progressing=False, Degraded=False. Logs a warning instead
 // of failing the test if the timeout is reached, since this is a best-effort
 // stabilization step after disruptive operations like TLS profile changes.
-func WaitForClusterOperatorsHealthy(t *testing.T, config *rest.Config) {
+func WaitForClusterOperatorsHealthy(ctx context.Context, t *testing.T, config *rest.Config) {
 	t.Helper()
 
 	dynClient, err := dynamic.NewForConfig(config)
@@ -919,7 +923,7 @@ func WaitForClusterOperatorsHealthy(t *testing.T, config *rest.Config) {
 
 	t.Log("waiting for all cluster operators to be healthy (Available=True, Progressing=False, Degraded=False)")
 
-	err = wait.PollUntilContextTimeout(t.Context(), 30*time.Second, 30*time.Minute, true, func(ctx context.Context) (bool, error) {
+	err = wait.PollUntilContextTimeout(ctx, 30*time.Second, 30*time.Minute, true, func(ctx context.Context) (bool, error) {
 		coList, err := dynClient.Resource(clusterOperatorGVR).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			t.Logf("transient error listing cluster operators: %v", err)

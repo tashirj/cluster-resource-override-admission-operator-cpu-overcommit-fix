@@ -323,7 +323,7 @@ func TestClusterResourceOverrideAdmissionWithOptIn(t *testing.T) {
 
 	t.Logf("setting webhook configuration - %s", configuration.String())
 	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
+	defer helper.RemoveAdmissionWebhook(t.Context(), t, client.Operator, current.GetName())
 
 	t.Log("waiting for webhook configuration to take effect")
 	current = helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
@@ -376,7 +376,7 @@ func TestClusterResourceOverrideAdmissionWithConfigurationChange(t *testing.T) {
 	t.Logf("initial configuration - %s", before.String())
 
 	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
+	defer helper.RemoveAdmissionWebhook(t.Context(), t, client.Operator, current.GetName())
 
 	current = helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
 	require.Equal(t, croSpec.Hash(), current.Status.Hash.Configuration)
@@ -464,7 +464,7 @@ func TestClusterResourceOverrideAdmissionWithNoOptIn(t *testing.T) {
 	}
 
 	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
+	defer helper.RemoveAdmissionWebhook(t.Context(), t, client.Operator, current.GetName())
 
 	current = helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
 
@@ -530,7 +530,7 @@ func TestClusterResourceOverrideDeploymentOverrides(t *testing.T) {
 
 	t.Logf("setting webhook configuration - %s", configuration.String())
 	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, &deploymentOverrides)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
+	defer helper.RemoveAdmissionWebhook(t.Context(), t, client.Operator, current.GetName())
 
 	t.Log("waiting for webhook configuration to take effect")
 	current = helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
@@ -561,7 +561,7 @@ func TestClusterResourceOverrideAdmissionWithCPURequestToRequestPercent(t *testi
 
 	t.Logf("setting webhook configuration - %s", configuration.String())
 	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
-	defer helper.RemoveAdmissionWebhook(t, client.Operator, current.GetName())
+	defer helper.RemoveAdmissionWebhook(t.Context(), t, client.Operator, current.GetName())
 
 	t.Log("waiting for webhook configuration to take effect")
 	current = helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
@@ -640,7 +640,7 @@ func setupCRO(t *testing.T, client *helper.Client, croConfig ...operatorv1.PodRe
 	current, changed := helper.EnsureAdmissionWebhook(t, client.Operator, "cluster", override, nil)
 	croName := current.GetName()
 	// t.Cleanup runs LIFO: registered first so the CRO is removed last.
-	t.Cleanup(func() { helper.RemoveAdmissionWebhook(t, client.Operator, croName) })
+	t.Cleanup(func() { helper.RemoveAdmissionWebhook(context.Background(), t, client.Operator, croName) })
 
 	t.Log("waiting for CRO webhook to become available")
 	helper.Wait(t, client.Operator, "cluster", helper.GetAvailableConditionFunc(current, changed))
@@ -1050,7 +1050,7 @@ func TestResourceOverrideConfigurationChange(t *testing.T) {
 	t.Log("updating ResourceOverride to new ratios")
 	ro.Spec.PodResourceOverride.CPURequestToLimitPercent = 75
 	ro.Spec.PodResourceOverride.MemoryRequestToLimitPercent = 75
-	_, err := client.Operator.AutoscalingV1().ResourceOverrides(ns.GetName()).Update(context.TODO(), ro, metav1.UpdateOptions{})
+	_, err := client.Operator.AutoscalingV1().ResourceOverrides(ns.GetName()).Update(t.Context(), ro, metav1.UpdateOptions{})
 	require.NoError(t, err)
 
 	t.Log("creating pod and verifying updated RO ratios (retrying until informer syncs)")

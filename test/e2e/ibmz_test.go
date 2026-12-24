@@ -9,11 +9,10 @@ package e2e
 // TestClusterResourceOverrideAdmissionWithCPURequestToRequestPercent in e2e_test.go;
 // the unique value here is real IFL hardware execution and the full annotation contract.
 //
-// TestIBMZCPURequestToRequestPercentOverwritesLimitBasedRequest and
-// TestIBMZResourceOverrideConflictEmitsWarningEventOnLoser cover scenarios not
-// present in e2e_test.go. Their assertions are architecture-independent, so unlike
-// the test above they are not skipped on amd64-only clusters. They do pin to a real
-// s390x node when the cluster has one, so IBM Z coverage is exercised where available.
+// TestClusterResourceOverrideCPURequestToRequestPercentOverwritesLimitBasedRequest and
+// TestResourceOverrideConflictEmitsWarningEventOnLoser cover scenarios not present in
+// e2e_test.go. Their assertions do not depend on the node architecture, so they run on
+// any cluster.
 
 import (
 	"context"
@@ -136,12 +135,12 @@ func TestIBMZCPURequestToRequestPercentNoCPULimit(t *testing.T) {
 		"pod must have run on an s390x node, not %s", nodeName)
 }
 
-// TestIBMZCPURequestToRequestPercentOverwritesLimitBasedRequest covers a profile
+// TestClusterResourceOverrideCPURequestToRequestPercentOverwritesLimitBasedRequest covers a profile
 // that configures both cpuRequestToLimitPercent and cpuRequestToRequestPercent
 // together. cpuRequestToRequestPercent always runs last and overwrites the result
 // of cpuRequestToLimitPercent, deriving from the pod's original CPU request
 // (preserved via annotation) rather than the intermediate value already written.
-func TestIBMZCPURequestToRequestPercentOverwritesLimitBasedRequest(t *testing.T) {
+func TestClusterResourceOverrideCPURequestToRequestPercentOverwritesLimitBasedRequest(t *testing.T) {
 	client := helper.NewClient(t, options.config)
 
 	setupCRO(t, client, operatorv1.PodResourceOverrideSpec{
@@ -149,7 +148,7 @@ func TestIBMZCPURequestToRequestPercentOverwritesLimitBasedRequest(t *testing.T)
 		CPURequestToRequestPercent: 50, // overwrites with 50% of the *original* 800m request = 400m
 	})
 
-	ns, disposer := helper.NewNamespace(t, client.Kubernetes, "ibmz-e2e", true)
+	ns, disposer := helper.NewNamespace(t, client.Kubernetes, "croo-e2e", true)
 	defer disposer.Dispose()
 
 	spec := corev1.PodSpec{
@@ -181,18 +180,18 @@ func TestIBMZCPURequestToRequestPercentOverwritesLimitBasedRequest(t *testing.T)
 	defer podDisposer.Dispose()
 }
 
-// TestIBMZResourceOverrideConflictEmitsWarningEventOnLoser covers the namespace-scoped
+// TestResourceOverrideConflictEmitsWarningEventOnLoser covers the namespace-scoped
 // ResourceOverride path with explicit podSelector:
 //
-//  1. Two ResourceOverride objects (a-ibmz-ro and b-ibmz-ro) in the same namespace both
-//     match pods with label app.kubernetes.io/name=ibmz-conflict.
-//  2. For a matching pod, the lexicographically-first name (a-ibmz-ro) wins (50% ratio applied),
-//     and an OverrideConflict Warning event is recorded against the loser (b-ibmz-ro) naming the winner.
+//  1. Two ResourceOverride objects (a-ro and b-ro) in the same namespace both
+//     match pods with label app.kubernetes.io/name=conflict.
+//  2. For a matching pod, the lexicographically-first name (a-ro) wins (50% ratio applied),
+//     and an OverrideConflict Warning event is recorded against the loser (b-ro) naming the winner.
 //  3. Probing continues within one bounded retry until BOTH the mutation and the Warning event are observed,
 //     ensuring the webhook cache has synced both objects and executed conflict resolution during admission.
 //  4. A non-matching pod falls back to the cluster-wide CRO configuration (90% ratio applied)
 //     without triggering namespace override conflict.
-func TestIBMZResourceOverrideConflictEmitsWarningEventOnLoser(t *testing.T) {
+func TestResourceOverrideConflictEmitsWarningEventOnLoser(t *testing.T) {
 	client := helper.NewClient(t, options.config)
 
 	// Cluster-wide fallback deliberately different from either RO below (90%), to confirm
@@ -201,13 +200,13 @@ func TestIBMZResourceOverrideConflictEmitsWarningEventOnLoser(t *testing.T) {
 		CPURequestToRequestPercent: 90,
 	})
 
-	ns, nsDisposer := helper.NewNamespace(t, client.Kubernetes, "ibmz-e2e", true)
+	ns, nsDisposer := helper.NewNamespace(t, client.Kubernetes, "croo-e2e", true)
 	defer nsDisposer.Dispose()
 
-	const winnerName = "a-ibmz-ro"
-	const loserName = "b-ibmz-ro"
+	const winnerName = "a-ro"
+	const loserName = "b-ro"
 	matchLabels := map[string]string{
-		"app.kubernetes.io/name": "ibmz-conflict",
+		"app.kubernetes.io/name": "conflict",
 	}
 
 	winnerSpec := autoscalingv1.ResourceOverrideSpec{
@@ -266,7 +265,7 @@ func TestIBMZResourceOverrideConflictEmitsWarningEventOnLoser(t *testing.T) {
 	// 2. Non-matching pod (different labels): should not match either ResourceOverride and
 	// must fall back to the cluster-wide CRO override (90% = 900m).
 	nonMatchingLabels := map[string]string{
-		"app.kubernetes.io/name": "ibmz-nonmatching",
+		"app.kubernetes.io/name": "nonmatching",
 	}
 	resourceWantFallback := map[string]corev1.ResourceRequirements{
 		"app": {

@@ -3,11 +3,13 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	configv1 "github.com/openshift/api/config/v1"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 
@@ -19,9 +21,14 @@ import (
 const operandName = "clusterresourceoverride"
 
 // tlsCleanupTimeout bounds the API calls made by the t.Cleanup that restores the
-// APIServer TLS state, so a struggling API server cannot stall the suite, which runs
-// under `go test -timeout=15m`.
+// APIServer TLS state, so a struggling API server cannot stall the suite.
 const tlsCleanupTimeout = 3 * time.Minute
+
+// clusterSettleTimeout bounds the wait for all cluster operators to become healthy after
+// the APIServer TLS state is restored. Restoring it makes the kube-apiserver and related
+// operators roll out, which takes several minutes. WaitForClusterOperatorsHealthy only logs
+// a warning on timeout, and the Makefile e2e -timeout must leave room for this wait.
+const clusterSettleTimeout = 20 * time.Minute
 
 // verifyOperandTLSArgs fetches the current cluster APIServer TLS profile and
 // waits until the operand deployment's container args reflect it.
@@ -60,6 +67,7 @@ func ensureOperandDeployment(t *testing.T, client *helper.Client) {
 // profile, then registers a t.Cleanup to restore both if the test changed them.
 func saveAndRestoreTLSState(t *testing.T) (initialProfile []byte) {
 	t.Helper()
+	helper.ResetTLSStateMutated()
 	initialAdherence := helper.GetAPIServerTLSAdherencePolicy(t.Context(), t, options.config)
 	initialProfile = helper.GetAPIServerTLSProfile(t.Context(), t, options.config)
 	t.Cleanup(func() {
@@ -68,20 +76,47 @@ func saveAndRestoreTLSState(t *testing.T) (initialProfile []byte) {
 		ctx, cancel := context.WithTimeout(context.Background(), tlsCleanupTimeout)
 		defer cancel()
 
-		// The cleanup is registered before the test changes anything, so it also runs
-		// when the test fails early. Leave the cluster untouched if nothing changed.
-		if helper.GetAPIServerTLSAdherencePolicy(ctx, t, options.config) == initialAdherence &&
-			bytes.Equal(helper.GetAPIServerTLSProfile(ctx, t, options.config), initialProfile) {
-			t.Log("APIServer TLS state unchanged by the test; skipping restore")
-			return
-		}
-
 		adherence := initialAdherence
 		if adherence == "" {
 			adherence = string(configv1.TLSAdherencePolicyLegacyAdheringComponentsOnly)
 		}
-		helper.SetAPIServerTLSAdherencePolicy(ctx, t, options.config, adherence)
-		helper.SetAPIServerTLSProfile(ctx, t, options.config, initialProfile)
+
+		// The cleanup is registered before the test changes anything, so it also runs
+		// when the test fails early. Leave the cluster untouched only when both reads
+		// succeed and show nothing changed. A failed read is not proof of "unchanged",
+		// so fall through to the restore. Retry transient API errors until the timeout,
+		// and always attempt both writes so one failure cannot skip the other.
+		err := wait.PollUntilContextCancel(ctx, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+			currentAdherence, adherenceErr := helper.TryGetAPIServerTLSAdherencePolicy(ctx, t, options.config)
+			currentProfile, profileErr := helper.TryGetAPIServerTLSProfile(ctx, t, options.config)
+			if adherenceErr == nil && profileErr == nil &&
+				currentAdherence == initialAdherence && bytes.Equal(currentProfile, initialProfile) {
+				t.Log("APIServer TLS state unchanged by the test; skipping restore")
+				return true, nil
+			}
+
+			adherenceErr = helper.TrySetAPIServerTLSAdherencePolicy(ctx, t, options.config, adherence)
+			profileErr = helper.TrySetAPIServerTLSProfile(ctx, t, options.config, initialProfile)
+			if err := errors.Join(adherenceErr, profileErr); err != nil {
+				t.Logf("restoring APIServer TLS state failed, will retry: %v", err)
+				return false, nil
+			}
+			return true, nil
+		})
+		if err != nil {
+			t.Errorf("failed to restore APIServer TLS state: %v", err)
+			return
+		}
+
+		// A successful TLS write (here or in the test body) triggers cluster operator
+		// rollouts. Wait for them to settle so the next test does not start against a
+		// rolling cluster; this also covers a test that changed and reverted the state
+		// itself. On an already-healthy cluster the wait returns on its first poll.
+		if helper.TLSStateMutated() {
+			settleCtx, settleCancel := context.WithTimeout(context.Background(), clusterSettleTimeout)
+			defer settleCancel()
+			helper.WaitForClusterOperatorsHealthy(settleCtx, t, options.config)
+		}
 	})
 	return
 }

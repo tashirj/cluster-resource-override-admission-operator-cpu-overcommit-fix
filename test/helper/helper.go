@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -711,36 +712,75 @@ var clusterOperatorGVR = schema.GroupVersionResource{
 // the field is not set.
 func GetAPIServerTLSProfile(ctx context.Context, t *testing.T, config *rest.Config) []byte {
 	t.Helper()
-
-	dynClient, err := dynamic.NewForConfig(config)
-	require.NoError(t, err)
-
-	apiServer, err := dynClient.Resource(apiServerGVR).Get(ctx, "cluster", metav1.GetOptions{})
-	require.NoError(t, err)
-
-	profile, found, err := unstructured.NestedFieldNoCopy(apiServer.Object, "spec", "tlsSecurityProfile")
-	require.NoError(t, err)
-	if !found || profile == nil {
-		return nil
-	}
-
-	raw, err := json.Marshal(profile)
+	raw, err := TryGetAPIServerTLSProfile(ctx, t, config)
 	require.NoError(t, err)
 	return raw
 }
+
+// TryGetAPIServerTLSProfile is like GetAPIServerTLSProfile but returns any error
+// instead of failing the test, so it can be used from cleanups that must not abort.
+func TryGetAPIServerTLSProfile(ctx context.Context, t *testing.T, config *rest.Config) ([]byte, error) {
+	t.Helper()
+
+	dynClient, err := dynamic.NewForConfig(config)
+	if err != nil {
+		return nil, err
+	}
+
+	apiServer, err := dynClient.Resource(apiServerGVR).Get(ctx, "cluster", metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+
+	profile, found, err := unstructured.NestedFieldNoCopy(apiServer.Object, "spec", "tlsSecurityProfile")
+	if err != nil {
+		return nil, err
+	}
+	if !found || profile == nil {
+		return nil, nil
+	}
+
+	return json.Marshal(profile)
+}
+
+// tlsStateMutated records whether the current test (including its cleanup)
+// issued a successful write to the APIServer TLS state through the helpers
+// below. The e2e tests run sequentially, so one package-level flag is enough:
+// saveAndRestoreTLSState resets it before the test body and checks it in its
+// t.Cleanup.
+var tlsStateMutated atomic.Bool
+
+// ResetTLSStateMutated clears the TLS mutation flag before a test that
+// snapshots and restores the APIServer TLS state.
+func ResetTLSStateMutated() { tlsStateMutated.Store(false) }
+
+// TLSStateMutated reports whether the current test (including its cleanup)
+// issued a successful write to the APIServer TLS state through these helpers.
+func TLSStateMutated() bool { return tlsStateMutated.Load() }
 
 // SetAPIServerTLSProfile patches spec.tlsSecurityProfile on the cluster
 // APIServer object to the value encoded in profileJSON. Pass nil to clear the
 // field (restoring the cluster default).
 func SetAPIServerTLSProfile(ctx context.Context, t *testing.T, config *rest.Config, profileJSON []byte) {
 	t.Helper()
+	require.NoError(t, TrySetAPIServerTLSProfile(ctx, t, config, profileJSON))
+}
+
+// TrySetAPIServerTLSProfile is like SetAPIServerTLSProfile but returns any error
+// instead of failing the test, so it can be used from cleanups that must not abort.
+func TrySetAPIServerTLSProfile(ctx context.Context, t *testing.T, config *rest.Config, profileJSON []byte) error {
+	t.Helper()
 
 	dynClient, err := dynamic.NewForConfig(config)
-	require.NoError(t, err)
+	if err != nil {
+		return err
+	}
 
 	var profileValue interface{}
 	if profileJSON != nil {
-		require.NoError(t, json.Unmarshal(profileJSON, &profileValue))
+		if err := json.Unmarshal(profileJSON, &profileValue); err != nil {
+			return err
+		}
 	}
 
 	patch := map[string]interface{}{
@@ -749,7 +789,9 @@ func SetAPIServerTLSProfile(ctx context.Context, t *testing.T, config *rest.Conf
 		},
 	}
 	patchBytes, err := json.Marshal(patch)
-	require.NoError(t, err)
+	if err != nil {
+		return err
+	}
 
 	_, err = dynClient.Resource(apiServerGVR).Patch(
 		ctx, "cluster",
@@ -757,22 +799,39 @@ func SetAPIServerTLSProfile(ctx context.Context, t *testing.T, config *rest.Conf
 		patchBytes,
 		metav1.PatchOptions{},
 	)
-	require.NoError(t, err)
+	if err == nil {
+		tlsStateMutated.Store(true)
+	}
+	return err
 }
 
 // GetAPIServerTLSAdherencePolicy returns the current spec.tlsAdherence value
 // of the cluster APIServer object, or "" if unset.
 func GetAPIServerTLSAdherencePolicy(ctx context.Context, t *testing.T, config *rest.Config) string {
 	t.Helper()
+	policy, err := TryGetAPIServerTLSAdherencePolicy(ctx, t, config)
+	require.NoError(t, err)
+	return policy
+}
+
+// TryGetAPIServerTLSAdherencePolicy is like GetAPIServerTLSAdherencePolicy but
+// returns any error instead of failing the test, so it can be used from cleanups
+// that must not abort.
+func TryGetAPIServerTLSAdherencePolicy(ctx context.Context, t *testing.T, config *rest.Config) (string, error) {
+	t.Helper()
 
 	dynClient, err := dynamic.NewForConfig(config)
-	require.NoError(t, err)
+	if err != nil {
+		return "", err
+	}
 
 	apiServer, err := dynClient.Resource(apiServerGVR).Get(ctx, "cluster", metav1.GetOptions{})
-	require.NoError(t, err)
+	if err != nil {
+		return "", err
+	}
 
 	policy, _, _ := unstructured.NestedString(apiServer.Object, "spec", "tlsAdherence")
-	return policy
+	return policy, nil
 }
 
 // SetAPIServerTLSAdherencePolicy patches spec.tlsAdherence on the cluster
@@ -815,6 +874,9 @@ func TrySetAPIServerTLSAdherencePolicy(ctx context.Context, t *testing.T, config
 		patchBytes,
 		metav1.PatchOptions{},
 	)
+	if err == nil {
+		tlsStateMutated.Store(true)
+	}
 	return err
 }
 

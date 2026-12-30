@@ -183,13 +183,19 @@ func TestClusterResourceOverrideCPURequestToRequestPercentOverwritesLimitBasedRe
 // TestResourceOverrideConflictEmitsWarningEventOnLoser covers the namespace-scoped
 // ResourceOverride path with explicit podSelector:
 //
-//  1. Two ResourceOverride objects (a-ro and b-ro) in the same namespace both
-//     match pods with label app.kubernetes.io/name=conflict.
-//  2. For a matching pod, the lexicographically-first name (a-ro) wins (50% ratio applied),
-//     and an OverrideConflict Warning event is recorded against the loser (b-ro) naming the winner.
+//  1. Two ResourceOverride objects in the same namespace: b-ro (75%) matches pods
+//     with label app.kubernetes.io/name=conflict; a-ro (50%) matches the same pods
+//     only when they also carry conflict-winner=true (a strict subset selector).
+//  2. b-ro is created before a-ro, so creation order and lexicographic name order
+//     disagree. For a pod matching both, the lexicographically-first name (a-ro)
+//     must still win (50% applied) and an OverrideConflict Warning event is recorded
+//     against the loser (b-ro) naming the winner (a-ro).
 //  3. Probing continues within one bounded retry until BOTH the mutation and the Warning event are observed,
 //     ensuring the webhook cache has synced both objects and executed conflict resolution during admission.
-//  4. A non-matching pod falls back to the cluster-wide CRO configuration (90% ratio applied)
+//  4. A pod matching only b-ro (base label, without conflict-winner=true) gets b-ro's
+//     75% ratio (750m), proving b-ro's selector is loaded and applied; the cluster-wide
+//     fallback would be 900m, so this assertion cannot pass via fallback.
+//  5. A non-matching pod falls back to the cluster-wide CRO configuration (90% ratio applied)
 //     without triggering namespace override conflict.
 func TestResourceOverrideConflictEmitsWarningEventOnLoser(t *testing.T) {
 	client := helper.NewClient(t, options.config)
@@ -205,33 +211,39 @@ func TestResourceOverrideConflictEmitsWarningEventOnLoser(t *testing.T) {
 
 	const winnerName = "a-ro"
 	const loserName = "b-ro"
-	matchLabels := map[string]string{
+	baseMatchLabels := map[string]string{
 		"app.kubernetes.io/name": "conflict",
 	}
+	winnerMatchLabels := map[string]string{
+		"app.kubernetes.io/name": "conflict",
+		"conflict-winner":        "true",
+	}
+
+	// Create b-ro before a-ro so creation order and lexicographic name order differ:
+	// only a name-ordered conflict resolver makes a-ro win.
+	loserSpec := autoscalingv1.ResourceOverrideSpec{
+		PodResourceOverride: autoscalingv1.PodResourceOverrideSpec{
+			CPURequestToRequestPercent: 75,
+		},
+		PodSelector: &metav1.LabelSelector{
+			MatchLabels: baseMatchLabels,
+		},
+	}
+	_, loserDisposer := helper.CreateResourceOverride(t, client.Operator, ns.GetName(), loserName, loserSpec)
+	defer loserDisposer.Dispose()
+	helper.WaitForResourceOverrideCondition(t, client.Operator, ns.GetName(), loserName, helper.IsResourceOverrideValidationPassing)
 
 	winnerSpec := autoscalingv1.ResourceOverrideSpec{
 		PodResourceOverride: autoscalingv1.PodResourceOverrideSpec{
 			CPURequestToRequestPercent: 50,
 		},
 		PodSelector: &metav1.LabelSelector{
-			MatchLabels: matchLabels,
+			MatchLabels: winnerMatchLabels,
 		},
 	}
 	_, winnerDisposer := helper.CreateResourceOverride(t, client.Operator, ns.GetName(), winnerName, winnerSpec)
 	defer winnerDisposer.Dispose()
 	helper.WaitForResourceOverrideCondition(t, client.Operator, ns.GetName(), winnerName, helper.IsResourceOverrideValidationPassing)
-
-	loserSpec := autoscalingv1.ResourceOverrideSpec{
-		PodResourceOverride: autoscalingv1.PodResourceOverrideSpec{
-			CPURequestToRequestPercent: 75,
-		},
-		PodSelector: &metav1.LabelSelector{
-			MatchLabels: matchLabels,
-		},
-	}
-	_, loserDisposer := helper.CreateResourceOverride(t, client.Operator, ns.GetName(), loserName, loserSpec)
-	defer loserDisposer.Dispose()
-	helper.WaitForResourceOverrideCondition(t, client.Operator, ns.GetName(), loserName, helper.IsResourceOverrideValidationPassing)
 
 	spec := corev1.PodSpec{
 		Containers: []corev1.Container{
@@ -244,7 +256,8 @@ func TestResourceOverrideConflictEmitsWarningEventOnLoser(t *testing.T) {
 	}
 	pinToS390xIfAvailable(t, client, &spec)
 
-	// 1. Matching pod: winnerName (50%) sorts before loserName (75%) lexicographically.
+	// 1. Pod matching both overrides: winnerName (50%) sorts before loserName (75%)
+	// lexicographically even though loserName was created first.
 	// Keep generating admission probes within one bounded retry until BOTH the expected
 	// mutation (500m) and the loser's warning event have been observed.
 	resourceWantWinner := map[string]corev1.ResourceRequirements{
@@ -255,14 +268,29 @@ func TestResourceOverrideConflictEmitsWarningEventOnLoser(t *testing.T) {
 		},
 	}
 	_, event, podDisposer := helper.EventuallyMustMatchPodMutation(
-		t, client.Kubernetes, ns.GetName(), helper.PodTemplate{Spec: spec, Labels: matchLabels}, resourceWantWinner,
+		t, client.Kubernetes, ns.GetName(), helper.PodTemplate{Spec: spec, Labels: winnerMatchLabels}, resourceWantWinner,
 		&helper.WarningEvent{Reason: "OverrideConflict", InvolvedObjectName: loserName},
 	)
 	defer podDisposer.Dispose()
 
 	require.Containsf(t, event.Message, winnerName, "expected the conflict event on the loser to name the winning ResourceOverride")
 
-	// 2. Non-matching pod (different labels): should not match either ResourceOverride and
+	// 2. Pod matching only b-ro (base label, no conflict-winner label): must receive
+	// b-ro's 75% ratio (750m). This positive assertion fails if b-ro's selector is
+	// not loaded/applied, unlike the 900m cluster-wide fallback below.
+	resourceWantLoserOnly := map[string]corev1.ResourceRequirements{
+		"app": {
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("750m"),
+			},
+		},
+	}
+	_, _, loserOnlyDisposer := helper.EventuallyMustMatchPodMutation(
+		t, client.Kubernetes, ns.GetName(), helper.PodTemplate{Spec: spec, Labels: baseMatchLabels}, resourceWantLoserOnly, nil,
+	)
+	defer loserOnlyDisposer.Dispose()
+
+	// 3. Non-matching pod (different labels): should not match either ResourceOverride and
 	// must fall back to the cluster-wide CRO override (90% = 900m).
 	nonMatchingLabels := map[string]string{
 		"app.kubernetes.io/name": "nonmatching",

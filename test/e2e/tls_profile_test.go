@@ -26,9 +26,9 @@ const tlsCleanupTimeout = 3 * time.Minute
 
 // clusterSettleTimeout bounds the wait for all cluster operators to become healthy after
 // the APIServer TLS state is restored. Restoring it makes the kube-apiserver and related
-// operators roll out, which takes several minutes. WaitForClusterOperatorsHealthy only logs
-// a warning on timeout, and the Makefile e2e -timeout must leave room for this wait.
-const clusterSettleTimeout = 20 * time.Minute
+// operators roll out, which can take ~20m on slower clusters. WaitForClusterOperatorsHealthy
+// only logs a warning on timeout, and the Makefile e2e -timeout must leave room for this wait.
+const clusterSettleTimeout = 25 * time.Minute
 
 // verifyOperandTLSArgs fetches the current cluster APIServer TLS profile and
 // waits until the operand deployment's container args reflect it.
